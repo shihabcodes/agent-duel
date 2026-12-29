@@ -1,0 +1,57 @@
+name: Fork tests
+
+# Runs the Arena engine tests on three systems. Lives only on ci/ branches of a fork, never in a PR.
+on:
+  push:
+    branches: ["ci/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Which test files to run, from arena-backend/packages/opencode.
+  FILES: test/arena/*.test.ts
+  SHARDS: 5
+
+jobs:
+  arena:
+    name: ${{ matrix.os }} ${{ matrix.shard }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, macos, windows]
+        shard: [0, 1, 2, 3, 4]
+    defaults:
+      run:
+        shell: bash
+        working-directory: arena-backend/packages/opencode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install dependencies
+        working-directory: arena-backend
+        run: bun install --frozen-lockfile
+      - name: Test
+        run: |
+          # Each file is its own process. The biggest are dealt out first, so the parts take about as long.
+          failed=0; mkdir -p "$RUNNER_TEMP/out"; echo "| File | Result | Seconds |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          for file in $(wc -c $FILES | grep -v ' total$' | sort -rn | awk -v n="$SHARDS" -v i="${{ matrix.shard }}" 'NR % n == i { print $2 }'); do
+            start=$SECONDS; out="$RUNNER_TEMP/out/$(basename "$file").txt"
+            bun test --timeout 120000 --only-failures "$file" > "$out" 2>&1 & pid=$!
+            ( sleep 1500; kill $pid ) > /dev/null 2>&1 & watch=$!
+            if wait $pid; then result=pass; else result=FAIL; failed=1; fi
+            kill $watch 2> /dev/null || true
+            counts=$(grep -E '^ *[0-9]+ (pass|fail|skip)$' "$out" | tr -s ' \n' ' ' || true)
+            echo "$result $file $counts $((SECONDS - start))s"
+            echo "| $file | $result, $counts | $((SECONDS - start)) |" >> "$GITHUB_STEP_SUMMARY"
+            [ $result = pass ] || { echo "::group::$file"; tail -n 150 "$out"; echo "::endgroup::"; }
+          done
+          exit $failed
