@@ -1,6 +1,6 @@
 name: Fork tests
 
-# Runs the Arena engine tests on three systems. Lives only on ci/ branches of a fork, never in a PR.
+# Runs the test suites on three systems. Lives only on ci/ branches of a fork, never in a PR.
 on:
   push:
     branches: ["ci/**"]
@@ -15,7 +15,6 @@ concurrency:
 env:
   # Which test files to run, from arena-backend/packages/opencode.
   FILES: test/arena/*.test.ts
-  SHARDS: 5
 
 jobs:
   arena:
@@ -25,8 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu, macos, windows]
+        os: [ubuntu, windows]
         shard: [0, 1, 2, 3, 4]
+        shards: [5]
+        # A fork gets about two Mac machines at once, and one that waits 15 minutes is cancelled.
+        include:
+          - { os: macos, shard: 0, shards: 2 }
+          - { os: macos, shard: 1, shards: 2 }
     defaults:
       run:
         shell: bash
@@ -39,11 +43,19 @@ jobs:
       - name: Install dependencies
         working-directory: arena-backend
         run: bun install --frozen-lockfile
+      - name: Git as the tests expect it
+        run: git config --global user.name Test && git config --global user.email test@example.com && git config --global init.defaultBranch main
+      - name: Test database
+        if: matrix.os == 'ubuntu'
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:8 --replSet rs0
+          for i in $(seq 30); do docker exec mongo mongosh --quiet --eval 'rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "127.0.0.1:27017" }] })' && break; sleep 1; done
+          echo "OPENCODE_ARENA_MONGODB_URI=mongodb://127.0.0.1:27017" >> "$GITHUB_ENV"
       - name: Test
         run: |
           # Each file is its own process. The biggest are dealt out first, so the parts take about as long.
           failed=0; mkdir -p "$RUNNER_TEMP/out"; echo "| File | Result | Seconds |" >> "$GITHUB_STEP_SUMMARY"; echo "|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          for file in $(wc -c $FILES | grep -v ' total$' | sort -rn | awk -v n="$SHARDS" -v i="${{ matrix.shard }}" 'NR % n == i { print $2 }'); do
+          for file in $(wc -c $FILES | grep -v ' total$' | sort -rn | awk -v n="${{ matrix.shards }}" -v i="${{ matrix.shard }}" 'NR % n == i { print $2 }'); do
             start=$SECONDS; out="$RUNNER_TEMP/out/$(basename "$file").txt"
             bun test --timeout 120000 --only-failures "$file" > "$out" 2>&1 & pid=$!
             ( sleep 1500; kill $pid ) > /dev/null 2>&1 & watch=$!
@@ -55,3 +67,74 @@ jobs:
             [ $result = pass ] || { echo "::group::$file"; tail -n 150 "$out"; echo "::endgroup::"; }
           done
           exit $failed
+
+  checks:
+    name: format, lint, typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+      AGENT_DUEL_SKIP_ARENA_INSTALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.20.0"
+          cache: npm
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: node scripts/npm-retry.mjs ci
+      - run: npm run format:check
+      - run: npm run lint
+        if: ${{ !cancelled() }}
+      - run: npm run build:server
+        if: ${{ !cancelled() }}
+      - run: npm run typecheck
+        if: ${{ !cancelled() }}
+      - name: Engine typecheck
+        if: ${{ !cancelled() }}
+        working-directory: arena-backend
+        run: bun install --frozen-lockfile && bun turbo typecheck --filter=opencode --filter=@opencode/core --filter=@agent-duel/arena-service
+
+  packages:
+    name: ${{ matrix.os }} ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, windows]
+        part: [server 1, server 2, server 3, other packages]
+        include:
+          - { os: ubuntu, part: app 1 }
+          - { os: ubuntu, part: app 2 }
+          - { os: ubuntu, part: app 3 }
+          - { os: ubuntu, part: app 4 }
+          - { os: ubuntu, part: server integration }
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGENT_DUEL_SKIP_ARENA_INSTALL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.20.0"
+          cache: npm
+      - run: node scripts/npm-retry.mjs ci
+      - run: npm run build:server
+      - name: Git as the tests expect it
+        run: git config --global user.name Test && git config --global user.email test@example.com && git config --global init.defaultBranch main
+      - name: Test
+        run: |
+          case "${{ matrix.part }}" in
+            app*) part="${{ matrix.part }}"; cd packages/app; npx vitest run --project unit --shard="${part#app }/4" ;;
+            "server integration") npm run test:integration --workspace=@getpaseo/server ;;
+            server*) part="${{ matrix.part }}"; cd packages/server; npx vitest run --fileParallelism --exclude "**/*.e2e.test.ts" --shard="${part#server }/3" ;;
+            *) failed=0
+              for package in protocol client highlight relay desktop; do echo "== $package"; npm run test --workspace=packages/$package || failed=1; done
+              echo "== cli"; npm run test:unit --workspace=packages/cli || failed=1
+              exit $failed ;;
+          esac
