@@ -1,0 +1,64 @@
+name: Fork tests
+
+# Windows only, for the tests of #594. Lives only on a ci/ branch of a fork, never in a PR.
+on:
+  push:
+    branches: ["ci/windows-594"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  as-ci:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install Arena dependencies
+        working-directory: arena-backend
+        run: bun install --frozen-lockfile
+      - name: Verify saves with locked files, files in use and open merges
+        working-directory: arena-backend/packages/opencode
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name CI
+          git config --global user.email ci@localhost
+          bun test --timeout 120000 test/arena/git.test.ts -t "^ArenaGit (?!apply).*(unreadable| locks |a lock$|is locked|closed folder|cannot be read|program holds|merge is open|merge unresolved|branches renamed)"
+      - name: Verify post-vote publication and recovery
+        if: ${{ !cancelled() }}
+        working-directory: arena-backend/packages/opencode
+        run: bun run test ./test/arena/battle-finalize-recovery.e2e.test.ts -t "winner publication after the vote" --bail
+
+  changed-setup:
+    name: ${{ matrix.tests }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tests:
+          - ArenaGit capitals and emptied folders of an applied winner
+          - ArenaGit apply of a winner that stops ignoring files
+          - ArenaGit apply where the checkout holds ignored files the winner has too
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Install Arena dependencies
+        working-directory: arena-backend
+        run: bun install --frozen-lockfile
+      - name: Test
+        working-directory: arena-backend/packages/opencode
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name CI
+          git config --global user.email ci@localhost
+          bun test --timeout 120000 test/arena/git.test.ts -t "^${{ matrix.tests }}"
